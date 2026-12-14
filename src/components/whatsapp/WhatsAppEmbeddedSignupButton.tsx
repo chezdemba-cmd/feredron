@@ -91,7 +91,9 @@ export function WhatsAppEmbeddedSignupButton({
   // Capture phone_number_id / waba_id postés par la fenêtre Embedded Signup.
   useEffect(() => {
     function onMessage(event: MessageEvent) {
-      if (!event.origin.endsWith("facebook.com")) return;
+      // Origine exacte : `endsWith("facebook.com")` acceptait aussi
+      // `https://evilfacebook.com`.
+      if (!/^https:\/\/([a-z0-9-]+\.)?facebook\.com$/.test(event.origin)) return;
       try {
         const data = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
         if (data?.type !== "WA_EMBEDDED_SIGNUP") return;

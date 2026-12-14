@@ -11,6 +11,7 @@ import {
   disconnectWhatsApp,
 } from "@/server/whatsapp/connection-service";
 import { exchangeSignupCode } from "@/server/whatsapp/embedded-signup";
+import { verifyPhoneNumberOwnership } from "@/server/whatsapp/ownership";
 import { getEnv } from "@/lib/env";
 import { sendConversationMessage } from "@/server/whatsapp/message-service";
 import {
@@ -63,14 +64,35 @@ export async function connectWhatsAppAction(
     });
     const input = connectWhatsAppSchema.parse(raw);
 
+    // Envoi WhatsApp réel actif : le numéro doit être prouvé auprès de Meta.
+    // Une connexion MOCK y est refusée — sinon elle permettrait de réserver le
+    // `phoneNumberId` d'une autre entreprise sans aucune vérification.
+    const env = getEnv();
+    let displayPhoneNumber = input.displayPhoneNumber ?? null;
+    let verifiedName = input.verifiedName ?? null;
+    if (env.WHATSAPP_PROVIDER === "meta") {
+      if (input.provider !== "META_CLOUD") {
+        throw Conflict("Le mode Mock n'est pas disponible : WhatsApp réel est activé sur ce serveur.");
+      }
+      const owned = await verifyPhoneNumberOwnership({
+        phoneNumberId: input.phoneNumberId,
+        businessAccountId: input.businessAccountId ?? null,
+        accessToken: input.accessToken ?? "",
+        graphVersion: env.META_GRAPH_API_VERSION,
+      });
+      if (!owned.ok) throw Conflict(owned.errorMessage);
+      displayPhoneNumber = owned.displayPhoneNumber ?? displayPhoneNumber;
+      verifiedName = owned.verifiedName ?? verifiedName;
+    }
+
     const res = await connectWhatsApp({
       organizationId: ctx.organization.id,
       actorUserId: ctx.user.id,
       provider: input.provider,
       phoneNumberId: input.phoneNumberId,
       businessAccountId: input.businessAccountId ?? null,
-      displayPhoneNumber: input.displayPhoneNumber ?? null,
-      verifiedName: input.verifiedName ?? null,
+      displayPhoneNumber,
+      verifiedName,
       accessToken: input.accessToken ?? "",
     });
 
@@ -111,12 +133,24 @@ export async function connectWhatsAppEmbeddedAction(
     });
     if (!exchanged.ok) throw Conflict(exchanged.errorMessage);
 
+    // phone_number_id / waba_id viennent du navigateur (postMessage) : on
+    // vérifie qu'ils appartiennent bien au compte Meta qui vient de se connecter.
+    const owned = await verifyPhoneNumberOwnership({
+      phoneNumberId: input.phoneNumberId,
+      businessAccountId: input.businessAccountId,
+      accessToken: exchanged.accessToken,
+      graphVersion: env.META_GRAPH_API_VERSION,
+    });
+    if (!owned.ok) throw Conflict(owned.errorMessage);
+
     const res = await connectWhatsApp({
       organizationId: ctx.organization.id,
       actorUserId: ctx.user.id,
       provider: "META_CLOUD",
       phoneNumberId: input.phoneNumberId,
       businessAccountId: input.businessAccountId,
+      displayPhoneNumber: owned.displayPhoneNumber,
+      verifiedName: owned.verifiedName,
       accessToken: exchanged.accessToken,
     });
 
