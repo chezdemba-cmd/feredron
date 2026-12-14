@@ -10,6 +10,10 @@ import { rateLimit } from "@/server/whatsapp/rate-limit";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+// Le traitement IA / voix s'exécute après la réponse 200 via `after()` : sur
+// Vercel, la fonction reste vivante jusqu'à cette limite (60 s = maximum
+// accepté sur tous les plans). Au-delà, l'idempotence permet un rejeu sûr.
+export const maxDuration = 60;
 
 /**
  * Webhook WhatsApp Business Cloud API.

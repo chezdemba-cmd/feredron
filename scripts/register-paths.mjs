@@ -60,6 +60,14 @@ const hooksSource = `
       return { url: "data:text/javascript," + encodeURIComponent(src), shortCircuit: true };
     }
 
+    // \`next\` n'a pas de champ "exports" : en ESM Node, \`next/server\` doit être
+    // résolu vers le fichier réel. On garde le vrai module (pas de stub) :
+    // hors requête, son \`after()\` lève une erreur, ce que \`runAfterResponse\`
+    // attend pour basculer sur son repli in-process.
+    if (specifier === "next/server") {
+      return nextResolve("next/server.js", context);
+    }
+
     if (specifier.startsWith("@/")) {
       const url = probe(resolvePath(SRC, specifier.slice(2)));
       if (url) return { url, shortCircuit: true };
