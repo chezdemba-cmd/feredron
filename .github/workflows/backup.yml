@@ -1,45 +1,123 @@
 name: Sauvegarde DB quotidienne
 
-# Automatise ce que docs/BACKUPS.md documentait sans jamais l'exécuter
-# automatiquement (§ audit production — gate "Backups"). Nécessite un secret
-# de dépôt PROD_DATABASE_URL (Settings → Secrets and variables → Actions)
-# pointant vers la base de production réelle — jamais commité.
+# Sauvegarde quotidienne de la base de production + test de restauration
+# automatique (docs/BACKUPS.md).
+#
+# Secrets de dépôt requis (Settings → Secrets and variables → Actions) :
+#   - PROD_DATABASE_URL            : URL Postgres de production. Sur Supabase,
+#                                    prendre le « Session pooler » (port 5432,
+#                                    compatible IPv4 — les runners GitHub n'ont
+#                                    pas d'IPv6), PAS le pooler transaction 6543.
+#   - BACKUP_ENCRYPTION_PASSPHRASE : phrase de passe longue (≥ 32 caractères
+#                                    aléatoires), conservée AUSSI hors GitHub
+#                                    (gestionnaire de mots de passe) — sinon les
+#                                    dumps sont irrécupérables.
+#
+# Le dump n'est JAMAIS publié en clair : il est chiffré (GPG, AES-256) avant
+# l'upload. Sur un dépôt public, les artefacts sont téléchargeables par
+# n'importe quel compte GitHub — le chiffrement est donc obligatoire.
 on:
   schedule:
     # 03:00 UTC chaque jour — hors heures ouvrées Bamako (UTC+0).
     - cron: "0 3 * * *"
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 jobs:
   backup:
     runs-on: ubuntu-latest
+
+    # Base éphémère pour vérifier que le dump est réellement restaurable.
+    services:
+      restore:
+        image: postgres:17
+        env:
+          POSTGRES_USER: restore
+          POSTGRES_PASSWORD: restore
+          POSTGRES_DB: restore
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install postgresql-client (pg_dump)
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install
-        run: npm ci
-
-      - name: Backup
+      - name: Vérifier les secrets
         env:
           DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
         run: |
+          missing=0
           if [ -z "$DATABASE_URL" ]; then
-            echo "::error::Secret PROD_DATABASE_URL absent — voir docs/BACKUPS.md. Aucune sauvegarde exécutée."
+            echo "::error::Secret PROD_DATABASE_URL absent — voir docs/BACKUPS.md."
+            missing=1
+          fi
+          if [ -z "$PASSPHRASE" ]; then
+            echo "::error::Secret BACKUP_ENCRYPTION_PASSPHRASE absent — voir docs/BACKUPS.md."
+            missing=1
+          fi
+          exit $missing
+
+      # pg_dump 17 (image officielle) : compatible avec les serveurs 9.2 → 17,
+      # évite l'erreur « server version mismatch » du client apt d'Ubuntu.
+      # Les paramètres propres à Prisma (?schema=, pgbouncer=, connection_limit=)
+      # sont retirés : libpq les refuse (« invalid URI query parameter »).
+      # Seul le schéma `public` (celui de l'appli) est sauvegardé : les schémas
+      # internes Supabase (auth, storage…) ne se restaurent pas hors Supabase.
+      - name: Dump (pg_dump 17, schéma public)
+        env:
+          RAW_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+        run: |
+          DATABASE_URL=$(printf '%s' "$RAW_DATABASE_URL" \
+            | sed -E 's/([?&])(schema|pgbouncer|connection_limit|pool_timeout)=[^&]*/\1/g; s/[?&]+$//; s/\?&+/?/; s/&&+/\&/g')
+          export DATABASE_URL
+          mkdir -p backups
+          FILE="feredron_$(date -u +%Y-%m-%d_%H%M%S).dump"
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+          docker run --rm --network host \
+            -e DATABASE_URL -e FILE \
+            -v "$PWD/backups:/backups" \
+            postgres:17 \
+            sh -c 'pg_dump --format=custom --no-owner --no-privileges --schema=public --dbname="$DATABASE_URL" --file="/backups/$FILE"'
+          ls -lh backups
+
+      - name: Test de restauration (base éphémère)
+        run: |
+          docker run --rm --network host \
+            -e PGPASSWORD=restore \
+            -v "$PWD/backups:/backups" \
+            postgres:17 \
+            pg_restore --no-owner --no-privileges --exit-on-error \
+              --host=localhost --username=restore --dbname=restore "/backups/$FILE"
+          q() {
+            docker run --rm --network host -e PGPASSWORD=restore postgres:17 \
+              psql -h localhost -U restore -d restore -tAc "$1"
+          }
+          TABLES=$(q "select count(*) from information_schema.tables where table_schema = 'public'")
+          MIGRATIONS=$(q "select count(*) from _prisma_migrations where finished_at is not null")
+          echo "Tables restaurées : $TABLES — migrations appliquées : $MIGRATIONS"
+          if [ "$TABLES" -lt 1 ] || [ "$MIGRATIONS" -lt 1 ]; then
+            echo "::error::Restauration incomplète — sauvegarde considérée comme invalide."
             exit 1
           fi
-          npm run db:backup
 
-      - name: Upload dump as artifact
+      - name: Chiffrer (GPG AES-256) et supprimer le clair
+        env:
+          PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
+        run: |
+          printf '%s' "$PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+            --output "backups/$FILE.gpg" "backups/$FILE"
+          shred -u "backups/$FILE"
+          ls -lh backups
+
+      - name: Archiver le dump chiffré
         uses: actions/upload-artifact@v4
         with:
           name: feredron-db-backup-${{ github.run_id }}
-          path: backups/*.dump
+          path: backups/*.dump.gpg
+          if-no-files-found: error
           retention-days: 35

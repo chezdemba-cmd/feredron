@@ -12,17 +12,40 @@
 
 ## Sauvegarde automatisée
 
-`.github/workflows/backup.yml` exécute `npm run db:backup` chaque jour à
-03:00 UTC (workflow_dispatch disponible pour un déclenchement manuel depuis
-GitHub Actions) et archive le dump comme artefact GitHub Actions (rétention
-35 jours — couvre la politique "7 quotidiennes" ci-dessus avec de la marge ;
-les paliers hebdo/mensuel restent à couvrir par les snapshots natifs du
-fournisseur Postgres managé, voir note ci-dessous).
+`.github/workflows/backup.yml` tourne chaque jour à 03:00 UTC
+(`workflow_dispatch` disponible pour un déclenchement manuel) :
 
-**Action ponctuelle requise** : ajouter le secret de dépôt
-`PROD_DATABASE_URL` (Settings → Secrets and variables → Actions du repo
-GitHub) avec l'URL de connexion à la base de production réelle. Sans ce
-secret, le workflow échoue explicitement (pas d'échec silencieux).
+1. `pg_dump` 17 (image Docker officielle) du schéma `public` ;
+2. **test de restauration automatique** dans une base PostgreSQL 17 éphémère
+   (échec du workflow si aucune table / migration n'est restaurée) ;
+3. **chiffrement GPG AES-256** du dump, suppression du fichier en clair ;
+4. archivage du seul fichier `.dump.gpg` comme artefact GitHub Actions
+   (rétention 35 jours — couvre les "7 quotidiennes" ; paliers hebdo/mensuel
+   via les snapshots natifs du fournisseur, voir note ci-dessous).
+
+> ⚠️ Sur un dépôt **public**, tout compte GitHub peut télécharger les
+> artefacts. Le chiffrement est donc indispensable — et le dépôt devrait de
+> toute façon être privé.
+
+**Actions ponctuelles requises** (Settings → Secrets and variables → Actions) :
+
+- `PROD_DATABASE_URL` : URL de la base de production. Sur Supabase, utiliser
+  le **Session pooler** (port 5432, IPv4) — la connexion directe est IPv6
+  (injoignable depuis les runners GitHub) et le pooler transaction (6543)
+  ne convient pas à `pg_dump`. Les paramètres Prisma (`?schema=public`,
+  `pgbouncer=true`…) sont retirés automatiquement.
+- `BACKUP_ENCRYPTION_PASSPHRASE` : phrase de passe aléatoire ≥ 32 caractères,
+  **conservée aussi hors GitHub** (gestionnaire de mots de passe) : sans
+  elle, aucun dump n'est récupérable.
+
+Sans ces secrets, le workflow échoue explicitement (pas d'échec silencieux).
+
+Déchiffrer un dump téléchargé :
+
+```bash
+gpg --decrypt feredron_AAAA-MM-JJ_HHMMSS.dump.gpg > feredron.dump
+pg_restore --clean --if-exists --no-owner --dbname="<RESTORE_DATABASE_URL>" feredron.dump
+```
 
 Si le fournisseur Postgres managé (Supabase/Neon) propose déjà des
 sauvegardes/PITR automatiques natives, les considérer comme la ligne de
